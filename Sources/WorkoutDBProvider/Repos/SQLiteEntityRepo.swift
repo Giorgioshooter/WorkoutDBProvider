@@ -20,6 +20,7 @@ class SQLiteEntityRepo: EntitiesRepo {
         }
         try execute("PRAGMA foreign_keys = ON;")
         try createTables()
+        try migrate()
     }
 
     deinit {
@@ -61,14 +62,42 @@ class SQLiteEntityRepo: EntitiesRepo {
             """)
     }
 
+    /// Schema changes since the original tables, tracked with `PRAGMA user_version`.
+    /// Each step runs once, in a transaction, and bumps the version.
+    private func migrate() throws {
+        if try schemaVersion() < 1 {
+            // 1: sessions can be in progress. Existing workouts count as finished at their own date.
+            try transaction("""
+                ALTER TABLE workout ADD COLUMN finished_at REAL;
+                UPDATE workout SET finished_at = date;
+                PRAGMA user_version = 1;
+                """)
+        }
+    }
+
+    func schemaVersion() throws -> Int {
+        try query("PRAGMA user_version;", [], map: { Int(sqlite3_column_int($0, 0)) }).first ?? 0
+    }
+
+    private func transaction(_ sql: String) throws {
+        do {
+            try execute("BEGIN;\n" + sql + "\nCOMMIT;")
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
+    }
+
     // MARK: - Workouts
 
+    private let workoutColumns = "id, name, date, finished_at"
+
     func fetchWorkouts() throws -> [WorkoutEntity] {
-        try query("SELECT id, name, date FROM workout;", [], map: workout(from:))
+        try query("SELECT \(workoutColumns) FROM workout;", [], map: workout(from:))
     }
 
     func fetchWorkoutById(id: String) throws -> WorkoutEntity {
-        guard let workout = try query("SELECT id, name, date FROM workout WHERE id = ?;",
+        guard let workout = try query("SELECT \(workoutColumns) FROM workout WHERE id = ?;",
                                       [.text(id)], map: workout(from:)).first else {
             throw EntitiesRepoError.noWorkoutFound
         }
@@ -213,7 +242,10 @@ class SQLiteEntityRepo: EntitiesRepo {
     private func workout(from s: OpaquePointer) -> WorkoutEntity {
         WorkoutEntity(id: text(s, 0),
                       workoutDescription: text(s, 1),
-                      workoutDate: Date(timeIntervalSince1970: sqlite3_column_double(s, 2)))
+                      workoutDate: Date(timeIntervalSince1970: sqlite3_column_double(s, 2)),
+                      finishedAt: sqlite3_column_type(s, 3) == SQLITE_NULL
+                          ? nil
+                          : Date(timeIntervalSince1970: sqlite3_column_double(s, 3)))
     }
 
     private func exercise(from s: OpaquePointer) -> ExerciseEntity {
